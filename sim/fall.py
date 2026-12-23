@@ -12,29 +12,37 @@ kd = 6
 ki = 60
 integral = 0.0
 
-times = [] 
+
+def pid_update(theta, omega, integral):
+    """The controller: the part that will later run in C on the STM32.
+
+    Gets the tilt (theta) and tilt speed (omega), and the integral from the last call.
+    Returns the motor command u and the new integral.
+    """
+    integral = integral + theta * dt                     # I: add up the tilt over time
+    u = kp * theta + ki * integral + kd * omega          # P + I + D
+    return u, integral
+
+
+times = []
 angles = []
 
 for step in range(2000):              # 2000 steps * 5 ms = 10 seconds
     t = step * dt                    # current time in seconds
 
-    # TODO 1: stop if the robot has fallen.
-    #   If abs(theta) is bigger than math.radians(45):
-    #   print the time t, then leave the loop with: break
-
-    if abs(theta) > math.radians(45) :
+    # Stop if the robot has fallen over
+    if abs(theta) > math.radians(45):
         print(f"fell over at t = {t:.2f} s")
         break
 
-    # TODO 2: your three lines from step1.py (alpha, omega, theta)
-    integral = integral + theta * dt
-    u = kp * theta + ki * integral + kd * omega
+    # Controller (later: STM32)
+    u, integral = pid_update(theta, omega, integral)
+
+    # Physics of the robot (stays on the PC)
     push = 2.0 if t >= 0.5 else 0.0     # a constant push from 0.5 s on
     alpha = (g / L) * theta - u / L + push
     omega = omega + alpha * dt
     theta = theta + omega * dt
-
-
 
     if step % 100 == 0:               # print only every 100th step (every 0.5 s)
         print(f"t = {t:.2f} s   angle = {math.degrees(theta):.2f} deg")
