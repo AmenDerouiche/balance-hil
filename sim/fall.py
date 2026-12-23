@@ -1,4 +1,5 @@
 import math
+import matplotlib.pyplot as plt
 
 g = 9.81
 L = 0.3
@@ -11,7 +12,10 @@ kd = 6
 ki = 60
 integral = 0.0
 
-for step in range(2000):              # 400 steps * 5 ms = 2 seconds
+times = [] 
+angles = []
+
+for step in range(2000):              # 2000 steps * 5 ms = 10 seconds
     t = step * dt                    # current time in seconds
 
     # TODO 1: stop if the robot has fallen.
@@ -30,5 +34,17 @@ for step in range(2000):              # 400 steps * 5 ms = 2 seconds
     omega = omega + alpha * dt
     theta = theta + omega * dt
 
-    if step % 100 == 0:               # print only every 20th step (every 0.1 s)
+
+
+    if step % 100 == 0:               # print only every 100th step (every 0.5 s)
         print(f"t = {t:.2f} s   angle = {math.degrees(theta):.2f} deg")
+    
+    times.append(t)
+    angles.append(math.degrees(theta))
+
+plt.plot(times, angles)
+plt.xlabel("time [s]")
+plt.ylabel("tilt angle [deg]")
+plt.title("Robot with PID controller and a push")
+plt.grid(True)
+plt.show()
