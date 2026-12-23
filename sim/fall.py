@@ -4,11 +4,12 @@ g = 9.81
 L = 0.3
 dt = 0.005
 alpha = 0.0
-theta = math.radians(1)
+theta = math.radians(0)
 omega = 0.0
 kp = 40
 kd = 6
-
+ki = 60
+integral = 0.0
 
 for step in range(2000):              # 400 steps * 5 ms = 2 seconds
     t = step * dt                    # current time in seconds
@@ -22,8 +23,10 @@ for step in range(2000):              # 400 steps * 5 ms = 2 seconds
         break
 
     # TODO 2: your three lines from step1.py (alpha, omega, theta)
-    u = kp * theta + kd * omega
-    alpha = (g / L) * theta - u / L
+    integral = integral + theta * dt
+    u = kp * theta + ki * integral + kd * omega
+    push = 2.0 if t >= 0.5 else 0.0     # a constant push from 0.5 s on
+    alpha = (g / L) * theta - u / L + push
     omega = omega + alpha * dt
     theta = theta + omega * dt
 
