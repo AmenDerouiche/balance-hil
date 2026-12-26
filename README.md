@@ -115,6 +115,7 @@ python3 sim/fall.py
 ```bash
 cd sim
 python3 hil.py                      # real time, plot at the end
+python3 hil.py --live               # watch the robot live while it runs
 python3 hil.py --drop 0.05          # lose 5 % of the frames
 python3 hil.py --corrupt 0.05       # flip one bit in 5 % of the frames
 python3 hil.py --outage 3.0 1.0     # no frames from t = 3 s for 1 s

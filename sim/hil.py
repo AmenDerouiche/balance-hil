@@ -18,10 +18,12 @@ Run:  python3 sim/hil.py                       real time, board on /dev/ttyACM0
       python3 sim/hil.py --drop 0.05           lose 5 % of the frames
       python3 sim/hil.py --corrupt 0.05        flip one bit in 5 % of the frames
       python3 sim/hil.py --outage 3.0 0.2      no frames at all from 3.0 s for 0.2 s
+      python3 sim/hil.py --live                watch the robot live while it runs
       python3 sim/hil.py --no-plot             for scripts: exit code 0 = PASS, 1 = FAIL
 """
 import argparse
 import math
+import multiprocessing
 import random
 import time
 
@@ -39,6 +41,8 @@ parser.add_argument("--corrupt", type=float, default=0.0, metavar="P",
 parser.add_argument("--outage", type=float, nargs=2, default=None, metavar=("START", "LENGTH"),
                     help="send nothing from START for LENGTH seconds")
 parser.add_argument("--seed", type=int, default=1, help="random seed, same seed = same faults")
+parser.add_argument("--live", action="store_true", help="live plot while running")
+parser.add_argument("--save-live", metavar="PNG", help=argparse.SUPPRESS)  # for tests: save + close
 parser.add_argument("--no-plot", action="store_true")
 args = parser.parse_args()
 
@@ -79,6 +83,17 @@ dt = 0.005
 theta = 0.0
 omega = 0.0
 u = 0.0                      # last valid command; held when an answer is missing
+
+# live plot: its own process, fed through a queue (see liveplot.py)
+live_queue = None
+if args.live or args.save_live:
+    import liveplot
+    ctx = multiprocessing.get_context("fork")   # child = copy of this process, runs only the plot
+    live_queue = ctx.Queue()
+    # daemon: the plot process is killed if this program stops early (e.g. port not found)
+    live_proc = ctx.Process(target=liveplot.run, args=(live_queue, args.save_live), daemon=True)
+    live_proc.start()
+    time.sleep(1.5)          # let the window open before the clock starts
 
 ser = serial.Serial(args.port, BAUD, timeout=REPLY_TIMEOUT)
 time.sleep(0.2)              # give the board a moment after opening the port
@@ -165,6 +180,8 @@ for step in range(2000):     # 2000 steps * 5 ms = 10 seconds of robot time
     times.append(t)
     angles.append(math.degrees(theta))
     held.append(not got_answer)
+    if live_queue is not None:
+        live_queue.put_nowait((t, math.degrees(theta), u, not got_answer))
 
 ser.close()
 elapsed = time.perf_counter() - start
@@ -196,7 +213,11 @@ passed = not fell and final < PASS_LIMIT_DEG and corrupt_answered == 0
 print(f"peak angle {peak:.2f} deg, final angle {final:.2f} deg")
 print(f"RESULT: {'PASS' if passed else 'FAIL'}")
 
-if not args.no_plot:
+if live_queue is not None:
+    live_queue.put(None)     # tell the plot the run is over
+    print("(close the live plot window to exit)" if not args.save_live else "")
+    live_proc.join()
+elif not args.no_plot:
     import matplotlib.pyplot as plt
 
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 7))
