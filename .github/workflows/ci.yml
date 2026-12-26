@@ -1,0 +1,25 @@
+# Runs on every push and pull request: the tests that need no board.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pc-tests:
+    name: PC tests (PID, protocol C + Python)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests
+        run: make test
+
+  arm-build:
+    name: Cortex-M4 build of shared firmware code
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ARM toolchain
+        run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi
+      - name: Compile pid.c and protocol.c for the STM32
+        run: make arm-check
