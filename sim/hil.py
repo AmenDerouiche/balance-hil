@@ -9,65 +9,44 @@ Real time: each step starts exactly 5 ms after the one before, like on
 a real robot. We measure how late each step really starts (jitter) and
 how often a step needs more than its 5 ms (deadline miss).
 
-Run:  python3 sim/hil.py                  real time, board on /dev/ttyACM0
-      python3 sim/hil.py --fast           as fast as possible (no waiting)
-      python3 sim/hil.py --port /dev/ttyACM1
+Fault injection: we can break the link on purpose and check that the
+system survives. If no valid answer comes back in time, the PC keeps
+using the last u ("hold last value"), like a real control unit would.
+
+Run:  python3 sim/hil.py                       real time, board on /dev/ttyACM0
+      python3 sim/hil.py --fast                as fast as possible (no waiting)
+      python3 sim/hil.py --drop 0.05           lose 5 % of the frames
+      python3 sim/hil.py --corrupt 0.05        flip one bit in 5 % of the frames
+      python3 sim/hil.py --outage 3.0 0.2      no frames at all from 3.0 s for 0.2 s
+      python3 sim/hil.py --no-plot             for scripts: exit code 0 = PASS, 1 = FAIL
 """
 import argparse
 import math
-import struct
+import random
 import time
 
 import serial
-import matplotlib.pyplot as plt
+
+from protocol import COMMAND_LEN, ProtocolError, build_state_frame, parse_command_frame
 
 parser = argparse.ArgumentParser(description="PC physics + STM32 PID over UART")
 parser.add_argument("--port", default="/dev/ttyACM0")
 parser.add_argument("--fast", action="store_true", help="no real-time pacing")
+parser.add_argument("--drop", type=float, default=0.0, metavar="P",
+                    help="probability that a frame is lost (not sent)")
+parser.add_argument("--corrupt", type=float, default=0.0, metavar="P",
+                    help="probability that one bit of a frame is flipped")
+parser.add_argument("--outage", type=float, nargs=2, default=None, metavar=("START", "LENGTH"),
+                    help="send nothing from START for LENGTH seconds")
+parser.add_argument("--seed", type=int, default=1, help="random seed, same seed = same faults")
+parser.add_argument("--no-plot", action="store_true")
 args = parser.parse_args()
 
-PORT = args.port
 BAUD = 115200
+REPLY_TIMEOUT = 0.004        # s: an answer later than this is treated as missing
+PASS_LIMIT_DEG = 0.5         # PASS if the robot did not fall and ends within this angle
 
-# ---- protocol (must match firmware/.../protocol.h) ----
-SYNC = b"\xAA\x55"
-THETA_SCALE = 10000   # counts per rad
-OMEGA_SCALE = 1000    # counts per rad/s
-U_SCALE = 1000        # counts per m/s^2
-
-
-def crc8(data):
-    """CRC-8, poly 0x07, init 0x00 - same as proto_crc8() in C."""
-    crc = 0
-    for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            crc = ((crc << 1) ^ 0x07) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
-    return crc
-
-
-def clamp16(x):
-    return max(-32768, min(32767, int(round(x))))
-
-
-def build_state_frame(seq, theta, omega):
-    """8 bytes: AA 55 seq theta(int16) omega(int16) crc"""
-    body = struct.pack("<Bhh", seq, clamp16(theta * THETA_SCALE), clamp16(omega * OMEGA_SCALE))
-    return SYNC + body + bytes([crc8(body)])
-
-
-def parse_command_frame(frame, expected_seq):
-    """7 bytes: AA 55 seq status u(int16) crc  ->  u in m/s^2"""
-    if len(frame) != 7:
-        raise IOError(f"timeout: got {len(frame)} of 7 bytes")
-    if frame[:2] != SYNC:
-        raise IOError(f"bad sync bytes: {frame.hex(' ')}")
-    if crc8(frame[2:6]) != frame[6]:
-        raise IOError(f"bad CRC: {frame.hex(' ')}")
-    seq, status, u_raw = struct.unpack("<BBh", frame[2:6])
-    if seq != expected_seq:
-        raise IOError(f"wrong seq: sent {expected_seq}, got {seq}")
-    return u_raw / U_SCALE, status
+rng = random.Random(args.seed)
 
 
 def wait_until(deadline):
@@ -86,22 +65,36 @@ def percentile(sorted_values, p):
     return sorted_values[min(len(sorted_values) - 1, int(p / 100 * len(sorted_values)))]
 
 
+def flip_random_bit(frame):
+    b = bytearray(frame)
+    i = rng.randrange(len(b) * 8)
+    b[i // 8] ^= 1 << (i % 8)
+    return bytes(b)
+
+
 # ---- physics (same as fall.py) ----
 g = 9.81
 L = 0.3
 dt = 0.005
 theta = 0.0
 omega = 0.0
+u = 0.0                      # last valid command; held when an answer is missing
 
-ser = serial.Serial(PORT, BAUD, timeout=0.1)
+ser = serial.Serial(args.port, BAUD, timeout=REPLY_TIMEOUT)
 time.sleep(0.2)              # give the board a moment after opening the port
 ser.reset_input_buffer()
 
-times, angles = [], []
-round_trips = []             # ms: send frame -> answer received
+times, angles, held = [], [], []
+round_trips = []             # ms: send frame -> answer received (good answers only)
 start_late = []              # ms: how late each step started (jitter)
 busy = []                    # ms: time from step start until its work was done
 misses = 0                   # steps that needed more than dt
+injected = {"drop": 0, "corrupt": 0, "outage": 0}
+corrupt_answered = 0         # corrupted frames that still got an answer (must stay 0)
+no_answer = 0                # steps where u had to be held
+longest_hold = 0             # most steps in a row without an answer
+hold_run = 0
+fell = False
 
 start = time.perf_counter()
 
@@ -109,6 +102,7 @@ for step in range(2000):     # 2000 steps * 5 ms = 10 seconds of robot time
     t = step * dt
     if abs(theta) > math.radians(45):
         print(f"fell over at t = {t:.2f} s")
+        fell = True
         break
 
     # --- real time: wait for this step's start time ---
@@ -118,11 +112,41 @@ for step in range(2000):     # 2000 steps * 5 ms = 10 seconds of robot time
     step_start = time.perf_counter()
     start_late.append((step_start - planned) * 1000)
 
+    # --- build the frame, maybe break it on purpose ---
+    frame = build_state_frame(step, theta, omega)
+    corrupted = False
+    in_outage = args.outage is not None and args.outage[0] <= t < args.outage[0] + args.outage[1]
+    if in_outage:
+        frame = None
+        injected["outage"] += 1
+    elif rng.random() < args.drop:
+        frame = None
+        injected["drop"] += 1
+    elif rng.random() < args.corrupt:
+        frame = flip_random_bit(frame)
+        corrupted = True
+        injected["corrupt"] += 1
+
     # --- ask the STM32 for u ---
-    seq = step & 0xFF
-    ser.write(build_state_frame(seq, theta, omega))
-    u, status = parse_command_frame(ser.read(7), seq)
-    round_trips.append((time.perf_counter() - step_start) * 1000)
+    got_answer = False
+    if frame is not None:
+        ser.reset_input_buffer()          # throw away late answers from earlier steps
+        ser.write(frame)
+        try:
+            u, status = parse_command_frame(ser.read(COMMAND_LEN), step)
+            got_answer = True
+            round_trips.append((time.perf_counter() - step_start) * 1000)
+        except ProtocolError:
+            pass                          # no valid answer: keep the last u
+    if corrupted and got_answer:
+        corrupt_answered += 1
+
+    if got_answer:
+        hold_run = 0
+    else:
+        no_answer += 1
+        hold_run += 1
+        longest_hold = max(longest_hold, hold_run)
 
     # --- physics step ---
     push = 2.0 if t >= 0.5 else 0.0
@@ -140,15 +164,17 @@ for step in range(2000):     # 2000 steps * 5 ms = 10 seconds of robot time
         print(f"t = {t:.2f} s   angle = {math.degrees(theta):.2f} deg")
     times.append(t)
     angles.append(math.degrees(theta))
+    held.append(not got_answer)
 
 ser.close()
 elapsed = time.perf_counter() - start
-n = len(round_trips)
+n = len(times)
 
-print(f"\n{n} frames in {elapsed:.2f} s ({'fast' if args.fast else 'real time'})")
-rt = sorted(round_trips)
-print(f"round trip : median {percentile(rt, 50):.2f} ms   99% {percentile(rt, 99):.2f} ms   "
-      f"max {rt[-1]:.2f} ms")
+print(f"\n{n} steps in {elapsed:.2f} s ({'fast' if args.fast else 'real time'})")
+if round_trips:
+    rt = sorted(round_trips)
+    print(f"round trip : median {percentile(rt, 50):.2f} ms   99% {percentile(rt, 99):.2f} ms   "
+          f"max {rt[-1]:.2f} ms")
 if not args.fast:
     late = sorted(start_late)
     print(f"start late : median {percentile(late, 50):.3f} ms   99% {percentile(late, 99):.3f} ms   "
@@ -156,21 +182,45 @@ if not args.fast:
     print(f"deadline misses (step took > {dt * 1000:.0f} ms): {misses} of {n} "
           f"({100 * misses / n:.2f} %)")
 
-fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 7))
-ax1.plot(times, angles)
-ax1.set_xlabel("time [s]")
-ax1.set_ylabel("tilt angle [deg]")
-ax1.set_title("PID on the STM32, physics on the PC")
-ax1.grid(True)
+if sum(injected.values()):
+    print(f"faults injected: {injected['drop']} dropped, {injected['corrupt']} corrupted, "
+          f"{injected['outage']} in outage")
+print(f"no answer (u held): {no_answer} steps, longest run {longest_hold} steps "
+      f"({longest_hold * dt * 1000:.0f} ms)")
+if injected["corrupt"]:
+    print(f"corrupted frames answered by the STM32: {corrupt_answered} (must be 0)")
 
-ax2.plot(times, busy[:len(times)], linewidth=0.8, label="step work (UART + physics)")
-if not args.fast:
-    ax2.plot(times, start_late[:len(times)], linewidth=0.8, label="start late (jitter)")
-ax2.axhline(dt * 1000, color="red", linestyle="--", label=f"deadline {dt * 1000:.0f} ms")
-ax2.set_xlabel("time [s]")
-ax2.set_ylabel("ms")
-ax2.set_title("Timing of each 5 ms step")
-ax2.grid(True)
-ax2.legend(loc="upper right")
-fig.tight_layout()
-plt.show()
+peak = max(abs(a) for a in angles) if angles else 0.0
+final = abs(angles[-1]) if angles else 0.0
+passed = not fell and final < PASS_LIMIT_DEG and corrupt_answered == 0
+print(f"peak angle {peak:.2f} deg, final angle {final:.2f} deg")
+print(f"RESULT: {'PASS' if passed else 'FAIL'}")
+
+if not args.no_plot:
+    import matplotlib.pyplot as plt
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 7))
+    ax1.plot(times, angles, label="tilt angle")
+    held_t = [tt for tt, h in zip(times, held) if h]
+    if held_t:
+        ax1.plot(held_t, [0] * len(held_t), "|", color="red", markersize=10,
+                 label="no answer, u held")
+        ax1.legend(loc="upper right")
+    ax1.set_xlabel("time [s]")
+    ax1.set_ylabel("tilt angle [deg]")
+    ax1.set_title("PID on the STM32, physics on the PC")
+    ax1.grid(True)
+
+    ax2.plot(times, busy, linewidth=0.8, label="step work (UART + physics)")
+    if not args.fast:
+        ax2.plot(times, start_late, linewidth=0.8, label="start late (jitter)")
+    ax2.axhline(dt * 1000, color="red", linestyle="--", label=f"deadline {dt * 1000:.0f} ms")
+    ax2.set_xlabel("time [s]")
+    ax2.set_ylabel("ms")
+    ax2.set_title("Timing of each 5 ms step")
+    ax2.grid(True)
+    ax2.legend(loc="upper right")
+    fig.tight_layout()
+    plt.show()
+
+raise SystemExit(0 if passed else 1)
