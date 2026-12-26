@@ -21,7 +21,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "pid.h"
+#include "protocol.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -31,7 +32,11 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#define CONTROL_DT        0.005f  /* 5 ms, same as dt in sim/fall.py */
+#define PID_KP            40.0f
+#define PID_KI            60.0f
+#define PID_KD            6.0f
+#define LINK_TIMEOUT_TICKS 20u    /* 20 * 5 ms = 100 ms without a frame = link lost */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -51,7 +56,15 @@ TIM_HandleTypeDef htim6;
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
+static pid_ctrl_t     pid;
+static proto_parser_t parser;
+static uint8_t        rx_byte;            /* the UART interrupt puts each byte here */
 
+/* written in interrupts, read in main(): volatile so the compiler re-reads them */
+static proto_state_t      rx_frame;
+static volatile uint8_t   frame_ready = 0;
+static volatile uint8_t   frame_after_gap = 0;    /* 1 = link was lost before this frame */
+static volatile uint32_t  ticks_since_frame = LINK_TIMEOUT_TICKS;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -111,10 +124,13 @@ int main(void)
 
   /* USER CODE BEGIN BSP */
 
-  /* -- Sample board code to switch on leds ---- */
-  BSP_LED_On(LED2);
+  pid_init(&pid, PID_KP, PID_KI, PID_KD, CONTROL_DT);
+  proto_parser_init(&parser);
 
-  /* Start the 5 ms control-loop tick (TIM6, 200 Hz) */
+  /* Start receiving: one byte per interrupt, restarted in the callback */
+  HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
+
+  /* Start the 5 ms tick (TIM6, 200 Hz): link watchdog + LED heartbeat */
   HAL_TIM_Base_Start_IT(&htim6);
 
   /* USER CODE END BSP */
@@ -123,15 +139,24 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-
-    /* -- Sample board code for User push-button in interrupt mode ---- */
-    if (BspButtonState == BUTTON_PRESSED)
+    /* The PC sends the state, we answer with u. The PC waits for our
+       answer before its next physics step (lockstep), so the interrupt
+       cannot overwrite rx_frame while we use it. */
+    if (frame_ready)
     {
-      /* Update button state */
-      BspButtonState = BUTTON_RELEASED;
-      /* -- Sample board code to toggle leds ---- */
-      BSP_LED_Toggle(LED2);
-      /* ..... Perform your action ..... */
+      proto_state_t state = rx_frame;
+      uint8_t after_gap = frame_after_gap;
+      frame_ready = 0;
+
+      /* new run after a pause: start with a clean integral */
+      if (after_gap)
+        pid_reset(&pid);
+
+      float u = pid_update(&pid, state.theta, state.omega);
+
+      uint8_t tx[PROTO_COMMAND_LEN];
+      proto_build_command(state.seq, u, tx);
+      HAL_UART_Transmit(&huart2, tx, PROTO_COMMAND_LEN, 10);
     }
     /* USER CODE END WHILE */
 
@@ -283,23 +308,58 @@ static void MX_GPIO_Init(void)
 /* USER CODE BEGIN 4 */
 
 /**
-  * @brief  Called by the HAL every time a timer overflows.
-  *         TIM6 overflows every 5 ms (84 MHz / 8400 / 50 = 200 Hz).
-  *         For now: toggle LED2 every 100 ticks = 0.5 s, to prove the
-  *         timer runs at the right speed. Later the PID runs here.
+  * @brief  TIM6, every 5 ms: link watchdog and LED heartbeat.
+  *         LED blinks slowly (1 Hz) while waiting for the PC,
+  *         fast (10 Hz) while frames are coming in.
   */
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   if (htim->Instance == TIM6)
   {
-    static uint32_t ticks = 0;   /* static: keeps its value between calls */
+    static uint32_t led_ticks = 0;
 
-    ticks++;
-    if (ticks >= 100)            /* 100 * 5 ms = 0.5 s */
+    if (ticks_since_frame < LINK_TIMEOUT_TICKS)
+      ticks_since_frame++;
+
+    uint32_t half_period = (ticks_since_frame < LINK_TIMEOUT_TICKS) ? 10u : 100u;
+    if (++led_ticks >= half_period)
     {
-      ticks = 0;
+      led_ticks = 0;
       BSP_LED_Toggle(LED2);
     }
+  }
+}
+
+/**
+  * @brief  UART: one byte received. Feed it to the parser, restart receiving.
+  *         Kept short: no PID and no sending in here.
+  */
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART2)
+  {
+    proto_state_t frame;
+    if (proto_parser_feed(&parser, rx_byte, &frame))
+    {
+      rx_frame = frame;
+      frame_after_gap = (ticks_since_frame >= LINK_TIMEOUT_TICKS);
+      ticks_since_frame = 0;
+      frame_ready = 1;
+    }
+    HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
+  }
+}
+
+/**
+  * @brief  UART error (e.g. overrun: a byte came before we read the last one).
+  *         The HAL stops receiving on errors, so start it again.
+  */
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART2)
+  {
+    proto_parser_init(&parser);
+    HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
   }
 }
 
