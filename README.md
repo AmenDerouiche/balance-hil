@@ -110,7 +110,14 @@ The Python test checks that the PC side builds exactly the same bytes as the C s
 python3 sim/fall.py
 ```
 
-**With the board:** flash `firmware/hil_controller` with STM32CubeIDE, then:
+**With the board:** flash `firmware/hil_controller` with STM32CubeIDE, then run all fault scenarios
+(about 1 minute; stops at the first FAIL):
+
+```bash
+make test-board
+```
+
+Or run single scenarios:
 
 ```bash
 cd sim
