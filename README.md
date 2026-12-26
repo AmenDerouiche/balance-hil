@@ -136,15 +136,3 @@ firmware/hil_controller/
 tests/                 C and Python tests (run with make test)
 docs/                  project guide (PDF) and plots
 ```
-
-## A note on the name
-
-Strictly speaking this is **processor-in-the-loop (PIL)**. The controller gets its inputs as numbers over UART,
-not as electrical signals. A full hardware-in-the-loop setup would feed the angle in as an analog voltage (DAC → ADC)
-and read the motor command as a PWM signal. That is a possible next step with a second Nucleo board.
-
-## Next steps
-
-- Live plot while the robot runs
-- Move the firmware to FreeRTOS: separate tasks for communication and control
-- Electrical I/O (DAC/ADC, PWM) for true HIL
