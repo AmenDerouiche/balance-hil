@@ -1,0 +1,9 @@
+# CubeIDE workspace settings (personal, not part of the project)
+firmware/.metadata/
+
+# Build output (gets rebuilt from the source)
+Debug/
+Release/
+
+# Python
+__pycache__/
