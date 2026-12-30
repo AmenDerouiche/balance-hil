@@ -43,6 +43,7 @@ parser.add_argument("--outage", type=float, nargs=2, default=None, metavar=("STA
 parser.add_argument("--seed", type=int, default=1, help="random seed, same seed = same faults")
 parser.add_argument("--live", action="store_true", help="live plot while running")
 parser.add_argument("--save-live", metavar="PNG", help=argparse.SUPPRESS)  # for tests: save + close
+parser.add_argument("--csv", metavar="FILE", help="save the run (t, angle, u, held) for demo_gif.py")
 parser.add_argument("--no-plot", action="store_true")
 args = parser.parse_args()
 
@@ -99,7 +100,7 @@ ser = serial.Serial(args.port, BAUD, timeout=REPLY_TIMEOUT)
 time.sleep(0.2)              # give the board a moment after opening the port
 ser.reset_input_buffer()
 
-times, angles, held = [], [], []
+times, angles, us, held = [], [], [], []
 round_trips = []             # ms: send frame -> answer received (good answers only)
 start_late = []              # ms: how late each step started (jitter)
 busy = []                    # ms: time from step start until its work was done
@@ -179,6 +180,7 @@ for step in range(2000):     # 2000 steps * 5 ms = 10 seconds of robot time
         print(f"t = {t:.2f} s   angle = {math.degrees(theta):.2f} deg")
     times.append(t)
     angles.append(math.degrees(theta))
+    us.append(u)
     held.append(not got_answer)
     if live_queue is not None:
         live_queue.put_nowait((t, math.degrees(theta), u, not got_answer))
@@ -212,6 +214,12 @@ final = abs(angles[-1]) if angles else 0.0
 passed = not fell and final < PASS_LIMIT_DEG and corrupt_answered == 0
 print(f"peak angle {peak:.2f} deg, final angle {final:.2f} deg")
 print(f"RESULT: {'PASS' if passed else 'FAIL'}")
+
+if args.csv:
+    with open(args.csv, "w") as f:
+        f.write("t_s,angle_deg,u,held\n")
+        for row in zip(times, angles, us, held):
+            f.write(f"{row[0]:.3f},{row[1]:.5f},{row[2]:.3f},{int(row[3])}\n")
 
 if live_queue is not None:
     live_queue.put(None)     # tell the plot the run is over

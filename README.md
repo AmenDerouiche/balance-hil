@@ -9,6 +9,11 @@ The two talk over UART every 5 ms, in real time, with a binary protocol protecte
 This is the way embedded control software is tested in industry. You can check the real controller on the real chip,
 with real timing, before any motor or robot exists. You can also break the connection on purpose and watch what happens.
 
+![Demo: the robot is pushed, loses its link to the controller for 1.3 s, and recovers](docs/img/demo.gif)
+
+*Recorded from a real run. At 0.5 s the robot is pushed. From 3.0 s the link to the STM32 is cut for 1.3 s (red):
+the robot starts to fall. As soon as the link is back, the controller catches it.*
+
 ![Push recovery: tilt angle and timing of every 5 ms step](docs/img/push.png)
 
 *The robot gets a constant push from t = 0.5 s. The PID on the STM32 catches it within about 1.5 s.
@@ -148,6 +153,8 @@ Needs Python 3 with `pyserial` and `matplotlib`.
 sim/fall.py            pure Python simulation (robot + PID), the reference
 sim/hil.py             robot model on the PC, PID on the STM32, fault injection
 sim/protocol.py        PC side of the protocol
+sim/liveplot.py        live plot (own process)
+sim/demo_gif.py        makes the GIF above from a recorded run
 firmware/hil_controller/
   Core/Src/pid.c       PID controller
   Core/Src/protocol.c  frames + CRC
