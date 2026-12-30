@@ -18,6 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "cmsis_os.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -27,7 +28,12 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-
+/* What ControlTask hands to TxTask */
+typedef struct
+{
+  uint8_t seq;
+  float   u;      /* m/s^2 */
+} command_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -36,7 +42,9 @@
 #define PID_KP            40.0f
 #define PID_KI            60.0f
 #define PID_KD            6.0f
-#define LINK_TIMEOUT_TICKS 20u    /* 20 * 5 ms = 100 ms without a frame = link lost */
+#define LINK_TIMEOUT_MS   100u    /* no frame for this long = link lost (1 RTOS tick = 1 ms) */
+#define QUEUE_LENGTH      4u
+#define FLAG_TX_DONE      0x01u   /* thread flag: UART has sent the whole frame */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -55,16 +63,37 @@ TIM_HandleTypeDef htim6;
 
 UART_HandleTypeDef huart2;
 
+/* Definitions for defaultTask */
+osThreadId_t defaultTaskHandle;
+const osThreadAttr_t defaultTask_attributes = {
+  .name = "defaultTask",
+  .stack_size = 128 * 4,
+  .priority = (osPriority_t) osPriorityNormal,
+};
 /* USER CODE BEGIN PV */
-static pid_ctrl_t     pid;
-static proto_parser_t parser;
+static proto_parser_t parser;             /* only used in the UART interrupt */
 static uint8_t        rx_byte;            /* the UART interrupt puts each byte here */
 
-/* written in interrupts, read in main(): volatile so the compiler re-reads them */
-static proto_state_t      rx_frame;
-static volatile uint8_t   frame_ready = 0;
-static volatile uint8_t   frame_after_gap = 0;    /* 1 = link was lost before this frame */
-static volatile uint32_t  ticks_since_frame = LINK_TIMEOUT_TICKS;
+static volatile uint8_t link_up = 0;      /* written by ControlTask, read by the LED task */
+
+/* UART interrupt --stateQueue--> ControlTask --cmdQueue--> TxTask */
+static osMessageQueueId_t stateQueue;     /* proto_state_t */
+static osMessageQueueId_t cmdQueue;       /* command_t     */
+
+static osThreadId_t controlTaskHandle;
+static osThreadId_t txTaskHandle;
+
+/* Priorities: control > sending > LED (defaultTask, osPriorityNormal) */
+static const osThreadAttr_t controlTask_attributes = {
+  .name = "control",
+  .stack_size = 256 * 4,
+  .priority = osPriorityHigh,
+};
+static const osThreadAttr_t txTask_attributes = {
+  .name = "tx",
+  .stack_size = 256 * 4,
+  .priority = osPriorityAboveNormal,
+};
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -72,8 +101,11 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_TIM6_Init(void);
 static void MX_USART2_UART_Init(void);
-/* USER CODE BEGIN PFP */
+void StartDefaultTask(void *argument);
 
+/* USER CODE BEGIN PFP */
+static void ControlTask(void *argument);
+static void TxTask(void *argument);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -116,6 +148,43 @@ int main(void)
 
   /* USER CODE END 2 */
 
+  /* Init scheduler */
+  osKernelInitialize();
+
+  /* USER CODE BEGIN RTOS_MUTEX */
+  /* add mutexes, ... */
+  /* USER CODE END RTOS_MUTEX */
+
+  /* USER CODE BEGIN RTOS_SEMAPHORES */
+  /* add semaphores, ... */
+  /* USER CODE END RTOS_SEMAPHORES */
+
+  /* USER CODE BEGIN RTOS_TIMERS */
+  /* start timers, add new ones, ... */
+  /* USER CODE END RTOS_TIMERS */
+
+  /* USER CODE BEGIN RTOS_QUEUES */
+  stateQueue = osMessageQueueNew(QUEUE_LENGTH, sizeof(proto_state_t), NULL);
+  cmdQueue   = osMessageQueueNew(QUEUE_LENGTH, sizeof(command_t), NULL);
+  if (stateQueue == NULL || cmdQueue == NULL)
+    Error_Handler();
+  /* USER CODE END RTOS_QUEUES */
+
+  /* Create the thread(s) */
+  /* creation of defaultTask */
+  defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
+
+  /* USER CODE BEGIN RTOS_THREADS */
+  controlTaskHandle = osThreadNew(ControlTask, NULL, &controlTask_attributes);
+  txTaskHandle      = osThreadNew(TxTask, NULL, &txTask_attributes);
+  if (controlTaskHandle == NULL || txTaskHandle == NULL || defaultTaskHandle == NULL)
+    Error_Handler();
+  /* USER CODE END RTOS_THREADS */
+
+  /* USER CODE BEGIN RTOS_EVENTS */
+  /* add events, ... */
+  /* USER CODE END RTOS_EVENTS */
+
   /* Initialize leds */
   BSP_LED_Init(LED2);
 
@@ -123,41 +192,18 @@ int main(void)
   BSP_PB_Init(BUTTON_USER, BUTTON_MODE_EXTI);
 
   /* USER CODE BEGIN BSP */
-
-  pid_init(&pid, PID_KP, PID_KI, PID_KD, CONTROL_DT);
   proto_parser_init(&parser);
-
-  /* Start receiving: one byte per interrupt, restarted in the callback */
-  HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
-
-  /* Start the 5 ms tick (TIM6, 200 Hz): link watchdog + LED heartbeat */
-  HAL_TIM_Base_Start_IT(&htim6);
-
   /* USER CODE END BSP */
+
+  /* Start scheduler */
+  osKernelStart();
+
+  /* We should never get here as control is now taken by the scheduler */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    /* The PC sends the state, we answer with u. The PC waits for our
-       answer before its next physics step (lockstep), so the interrupt
-       cannot overwrite rx_frame while we use it. */
-    if (frame_ready)
-    {
-      proto_state_t state = rx_frame;
-      uint8_t after_gap = frame_after_gap;
-      frame_ready = 0;
-
-      /* new run after a pause: start with a clean integral */
-      if (after_gap)
-        pid_reset(&pid);
-
-      float u = pid_update(&pid, state.theta, state.omega);
-
-      uint8_t tx[PROTO_COMMAND_LEN];
-      proto_build_command(state.seq, u, tx);
-      HAL_UART_Transmit(&huart2, tx, PROTO_COMMAND_LEN, 10);
-    }
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -306,28 +352,65 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-
 /**
-  * @brief  TIM6, every 5 ms: link watchdog and LED heartbeat.
-  *         LED blinks slowly (1 Hz) while waiting for the PC,
-  *         fast (10 Hz) while frames are coming in.
+  * @brief  Runs the PID. Sleeps until the UART interrupt delivers a state frame.
+  *         The queue timeout is the link watchdog: after 100 ms without a
+  *         frame the integral is cleared, so the next run starts clean.
   */
-void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+static void ControlTask(void *argument)
 {
-  if (htim->Instance == TIM6)
+  (void)argument;
+  pid_ctrl_t    pid;
+  proto_state_t state;
+
+  pid_init(&pid, PID_KP, PID_KI, PID_KD, CONTROL_DT);
+
+  /* Start receiving: one byte per interrupt, restarted in the callback */
+  if (HAL_UART_Receive_IT(&huart2, &rx_byte, 1) != HAL_OK)
+    Error_Handler();
+
+  for (;;)
   {
-    static uint32_t led_ticks = 0;
-
-    if (ticks_since_frame < LINK_TIMEOUT_TICKS)
-      ticks_since_frame++;
-
-    uint32_t half_period = (ticks_since_frame < LINK_TIMEOUT_TICKS) ? 10u : 100u;
-    if (++led_ticks >= half_period)
+    if (osMessageQueueGet(stateQueue, &state, NULL, LINK_TIMEOUT_MS) == osOK)
     {
-      led_ticks = 0;
-      BSP_LED_Toggle(LED2);
+      link_up = 1;
+      command_t cmd = { .seq = state.seq, .u = pid_update(&pid, state.theta, state.omega) };
+      osMessageQueuePut(cmdQueue, &cmd, 0, 0);   /* never wait: control must not block on sending */
+    }
+    else
+    {
+      link_up = 0;
+      pid_reset(&pid);
     }
   }
+}
+
+/**
+  * @brief  Sends the commands. The UART works by interrupt, so this task
+  *         sleeps while the bytes go out instead of waiting in a loop.
+  */
+static void TxTask(void *argument)
+{
+  (void)argument;
+  command_t cmd;
+  uint8_t   tx[PROTO_COMMAND_LEN];
+
+  for (;;)
+  {
+    osMessageQueueGet(cmdQueue, &cmd, NULL, osWaitForever);
+    proto_build_command(cmd.seq, cmd.u, tx);
+    if (HAL_UART_Transmit_IT(&huart2, tx, PROTO_COMMAND_LEN) == HAL_OK)
+      osThreadFlagsWait(FLAG_TX_DONE, osFlagsWaitAny, osWaitForever);   /* tx[] is in use until then */
+  }
+}
+
+/**
+  * @brief  UART: the whole command frame is out. Wake up TxTask.
+  */
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART2)
+    osThreadFlagsSet(txTaskHandle, FLAG_TX_DONE);
 }
 
 /**
@@ -340,12 +423,7 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
   {
     proto_state_t frame;
     if (proto_parser_feed(&parser, rx_byte, &frame))
-    {
-      rx_frame = frame;
-      frame_after_gap = (ticks_since_frame >= LINK_TIMEOUT_TICKS);
-      ticks_since_frame = 0;
-      frame_ready = 1;
-    }
+      osMessageQueuePut(stateQueue, &frame, 0, 0);   /* timeout 0: interrupts must never wait */
     HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
   }
 }
@@ -363,7 +441,59 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
   }
 }
 
+/**
+  * @brief  FreeRTOS calls this when a task has used more stack than it has.
+  */
+void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
+{
+  (void)xTask;
+  (void)pcTaskName;
+  Error_Handler();
+}
 /* USER CODE END 4 */
+
+/* USER CODE BEGIN Header_StartDefaultTask */
+/**
+  * @brief  Function implementing the defaultTask thread.
+  * @param  argument: Not used
+  * @retval None
+  */
+/* USER CODE END Header_StartDefaultTask */
+void StartDefaultTask(void *argument)
+{
+  /* USER CODE BEGIN 5 */
+  /* Status LED: slow blink (1 Hz) while waiting for the PC,
+     fast blink (10 Hz) while frames are coming in. */
+  (void)argument;
+  for (;;)
+  {
+    BSP_LED_Toggle(LED2);
+    osDelay(link_up ? 50 : 500);
+  }
+  /* USER CODE END 5 */
+}
+
+/**
+  * @brief  Period elapsed callback in non blocking mode
+  * @note   This function is called  when TIM7 interrupt took place, inside
+  * HAL_TIM_IRQHandler(). It makes a direct call to HAL_IncTick() to increment
+  * a global variable "uwTick" used as application time base.
+  * @param  htim : TIM handle
+  * @retval None
+  */
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  /* USER CODE BEGIN Callback 0 */
+
+  /* USER CODE END Callback 0 */
+  if (htim->Instance == TIM7)
+  {
+    HAL_IncTick();
+  }
+  /* USER CODE BEGIN Callback 1 */
+
+  /* USER CODE END Callback 1 */
+}
 
 /**
   * @brief EXTI line detection callbacks

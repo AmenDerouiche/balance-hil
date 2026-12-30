@@ -42,9 +42,20 @@ The PC waits for each answer before the next step (lockstep), and each step star
 |---|---|
 | [`pid.c`](firmware/hil_controller/Core/Src/pid.c) | PID controller in `float` (uses the M4's hardware FPU). No HAL, so the same file is tested on the PC. |
 | [`protocol.c`](firmware/hil_controller/Core/Src/protocol.c) | Frame parser (byte by byte, resyncs after garbage) and frame builder with CRC-8. No HAL either. |
-| UART RX interrupt | Feeds each received byte to the parser. Kept short: no math in the interrupt. |
-| Main loop | When a complete, valid frame is in: run the PID, send u back. |
-| TIM6, 5 ms | **Link watchdog**: no frame for 100 ms means the link is lost, so the integral is cleared before the next run. Also drives the LED: slow blink while waiting, fast while running. |
+| [`main.c`](firmware/hil_controller/Core/Src/main.c) | UART interrupts and the three FreeRTOS tasks below. |
+
+The firmware runs on **FreeRTOS**. Each job is its own task, and the tasks pass data through queues:
+
+```mermaid
+flowchart LR
+    ISR["UART RX interrupt<br/>byte by byte into the parser"] -- "stateQueue" --> C["Control task (high)<br/>runs the PID"]
+    C -- "cmdQueue" --> T["TX task (medium)<br/>sends u by interrupt"]
+    C -. "link up / lost" .-> L["LED task (low)<br/>slow blink: waiting, fast: running"]
+```
+
+- **Control never waits for sending.** It has the highest priority and only puts its result into a queue.
+- **The link watchdog is the queue timeout.** If no frame arrives for 100 ms, the control task wakes up anyway and clears the integral, so the next run starts clean.
+- **Interrupts stay short:** no math and no waiting, they only pass data to a task.
 
 ### Protocol
 
@@ -65,7 +76,7 @@ Measured with the real board. Each run is 2000 steps (10 s of robot time); the r
 
 | | |
 |---|---|
-| Round trip PC → STM32 → PC | median **1.8–2.4 ms**, max **3.2–4.0 ms** |
+| Round trip PC → STM32 → PC | median **1.8–2.4 ms**, max **3.1–3.9 ms** |
 | Step start jitter (how late a step starts) | median **0.000 ms**, max **0.02–0.5 ms** |
 | Deadline misses (step took > 5 ms) | **0 of 2000** |
 
@@ -140,7 +151,7 @@ sim/protocol.py        PC side of the protocol
 firmware/hil_controller/
   Core/Src/pid.c       PID controller
   Core/Src/protocol.c  frames + CRC
-  Core/Src/main.c      UART interrupt, main loop, TIM6 watchdog
+  Core/Src/main.c      UART interrupts and FreeRTOS tasks
 tests/                 C and Python tests (run with make test)
 docs/                  project guide (PDF) and plots
 ```
